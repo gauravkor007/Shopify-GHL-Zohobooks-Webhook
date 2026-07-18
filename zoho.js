@@ -73,7 +73,7 @@ async function requestZoho(method, endpoint, data = null, params = {}) {
     }
 }
 
-async function findOrCreateCustomer(contactInfo) {
+async function findOrCreateCustomer(contactInfo, billingAddress) {
     if (!contactInfo.email) {
         throw new Error('Contact email is required to find or create a customer in Zoho Books');
     }
@@ -89,7 +89,6 @@ async function findOrCreateCustomer(contactInfo) {
 
     console.log('Customer not found, creating new customer...');
     
-    // Create new contact
     const contactName = `${contactInfo.first_name || ''} ${contactInfo.last_name || ''}`.trim() || contactInfo.name || contactInfo.email;
     
     const newContact = {
@@ -103,6 +102,29 @@ async function findOrCreateCustomer(contactInfo) {
             }
         ]
     };
+    
+    // Add billing address if available
+    if (billingAddress) {
+        let stateCode = (billingAddress.province_code || '').toUpperCase().trim();
+        // Zoho specific state codes
+        if (stateCode === 'AP') stateCode = 'AD';
+        if (stateCode === 'OR') stateCode = 'OD';
+        if (stateCode === 'UK') stateCode = 'UK';
+        if (stateCode === 'CG') stateCode = 'CG';
+        if (!stateCode) stateCode = 'MH';
+        
+        newContact.billing_address = {
+            attention: contactName,
+            address: billingAddress.address1 || '',
+            street2: billingAddress.address2 || '',
+            city: billingAddress.city || '',
+            state: stateCode,
+            zip: billingAddress.zip || '',
+            country: billingAddress.country_code || 'IN'
+        };
+        // Use the same for shipping address
+        newContact.shipping_address = newContact.billing_address;
+    }
 
     const createData = await requestZoho('POST', '/contacts', newContact);
     const newCustomerId = createData.contact.contact_id;
@@ -111,35 +133,68 @@ async function findOrCreateCustomer(contactInfo) {
     return newCustomerId;
 }
 
-async function createInvoice(customerId, orderData) {
+async function createInvoice(customerId, orderData, stateCode) {
     console.log(`Creating invoice for customer: ${customerId}`);
     
-    // Map order line items to Zoho Books format
-    // GHL provides line_items as an array
     const rawLineItems = orderData.line_items || [];
     
     if (rawLineItems.length === 0) {
         throw new Error('No line items found in the order data');
     }
 
-    const lineItems = rawLineItems.map(item => ({
-        name: item.title || 'Unknown Item',
-        rate: parseFloat(item.price || item.line_price || 0),
-        quantity: parseInt(item.quantity || 1, 10),
-        discount_amount: parseFloat(item.line_discount || 0)
-    }));
+    console.log('Fetching available taxes to map line items...');
+    const taxesData = await requestZoho('GET', '/settings/taxes');
+    const taxes = taxesData.taxes || [];
+    
+    const defaultTax = taxes.find(t => t.tax_percentage === 0 && t.tax_specification === 'intra') 
+                       || taxes.find(t => t.tax_percentage === 0) 
+                       || taxes[0];
+
+    const isIntraState = stateCode === 'MH';
+
+    const lineItems = rawLineItems.map(item => {
+        // Default to 5% GST as requested
+        let itemTaxPercentage = 5; 
+        if (item.tax_lines && item.tax_lines.length > 0) {
+            itemTaxPercentage = item.tax_lines.reduce((sum, tax) => sum + Math.round(parseFloat(tax.rate || 0) * 100), 0);
+        }
+
+        const expectedSpecification = isIntraState ? 'intra' : 'inter';
+
+        let matchingTax = taxes.find(t => t.tax_percentage === itemTaxPercentage && t.tax_specification === expectedSpecification) 
+                          || taxes.find(t => t.tax_percentage === itemTaxPercentage);
+                          
+        if (!matchingTax) {
+            matchingTax = defaultTax;
+        }
+
+        return {
+            name: item.title || 'Unknown Item',
+            rate: parseFloat(item.price || item.line_price || 0),
+            quantity: parseInt(item.quantity || 1, 10),
+            tax_id: matchingTax ? matchingTax.tax_id : '',
+            hsn_or_sac: '210690' // Default HSN code for food products/supplements
+        };
+    });
 
     const invoiceData = {
         customer_id: customerId,
         line_items: lineItems,
-        // Optional: specify date or reference number based on order data
-        // reference_number: orderData.order_id || orderData.id,
-        // date: new Date().toISOString().split('T')[0],
-        
-        // Status can be draft, or we could automatically mark it sent depending on config
-        // "status" field is implicitly draft on creation. 
-        // To send it immediately, there's a separate API or query param (`?send=true`)
+        is_inclusive_tax: true,
+        place_of_supply: stateCode || 'MH',
+        shipping_charge: parseFloat(orderData.shipping_charge || 0),
+        discount: parseFloat(orderData.total_discount || 0),
+        discount_type: 'entity_level',
+        reference_number: orderData.order_name || orderData.name || ''
     };
+    
+    if (orderData.created_at) {
+        // e.g. "2026-07-07 14:21:22" or "2026-07-07T14:21:22"
+        const dateParts = orderData.created_at.split(/[\sT]/);
+        if (dateParts.length > 0) {
+            invoiceData.date = dateParts[0];
+        }
+    }
 
     const invoiceResult = await requestZoho('POST', '/invoices', invoiceData);
     console.log(`Successfully created invoice in Zoho: ${invoiceResult.invoice.invoice_id}`);
@@ -148,21 +203,28 @@ async function createInvoice(customerId, orderData) {
 }
 
 async function processGHLWebhook(payload) {
-    console.log('Processing GHL Webhook payload...');
+    console.log('Processing Shopify Webhook payload...');
     
-    // Extract contact info
-    // GHL might send this under payload.contact, or flat on payload
-    const contactInfo = payload.contact || {
-        email: payload.email,
-        first_name: payload.first_name,
-        last_name: payload.last_name,
-        name: payload.name,
-        company_name: payload.company_name
+    // Extract contact info from Shopify's native payload structure
+    const contactInfo = {
+        email: payload.email || (payload.customer && payload.customer.email) || payload.contact_email,
+        first_name: payload.customer && payload.customer.first_name,
+        last_name: payload.customer && payload.customer.last_name,
+        company_name: payload.billing_address && payload.billing_address.company
     };
     
-    // Extract order info
-    // GHL might send this under payload.order, or flat on payload
-    const orderData = payload.order || payload;
+    const billingAddress = payload.billing_address;
+    let stateCode = 'MH';
+    if (billingAddress && billingAddress.province_code) {
+        stateCode = billingAddress.province_code.toUpperCase().trim();
+        if (stateCode === 'AP') stateCode = 'AD';
+        if (stateCode === 'OR') stateCode = 'OD';
+        if (stateCode === 'UK') stateCode = 'UK';
+        if (stateCode === 'CG') stateCode = 'CG';
+    }
+    
+    // In Shopify, line_items is at the root of the payload
+    const orderData = payload;
 
     if (!contactInfo.email) {
         throw new Error('Unable to extract customer email from webhook payload');
@@ -172,16 +234,52 @@ async function processGHLWebhook(payload) {
         throw new Error('Unable to extract order line items from webhook payload');
     }
 
-    const customerId = await findOrCreateCustomer(contactInfo);
-    const invoice = await createInvoice(customerId, orderData);
+    const customerId = await findOrCreateCustomer(contactInfo, billingAddress);
+    
+    // We unconditionally create the invoice since you mentioned new orders are prepaid 
+    // and we don't need the extra duplicate prevention logic.
+    const invoice = await createInvoice(customerId, orderData, stateCode);
+    
+    // Mark the invoice as sent so we can record a payment against it
+    console.log(`Marking invoice ${invoice.invoice_id} as sent...`);
+    await requestZoho('POST', `/invoices/${invoice.invoice_id}/status/sent`);
+    
+    let finalStatus = 'Sent (Unpaid)';
+    
+    // Only record a payment if the financial status is exactly 'paid'
+    if (orderData.financial_status === 'paid') {
+        console.log(`Recording payment for invoice ${invoice.invoice_id}...`);
+        
+        const invoiceTotal = invoice.total;
+        
+        const paymentData = {
+            customer_id: customerId,
+            payment_mode: 'Shopify Payment',
+            amount: invoiceTotal,
+            date: invoice.date || new Date().toISOString().split('T')[0],
+            invoices: [
+                {
+                    invoice_id: invoice.invoice_id,
+                    amount_applied: invoiceTotal
+                }
+            ]
+        };
+        await requestZoho('POST', '/customerpayments', paymentData);
+        console.log(`Payment recorded successfully for invoice ${invoice.invoice_id}`);
+        finalStatus = 'Paid';
+    } else {
+        console.log(`Skipping payment record because financial status is: ${orderData.financial_status || 'unknown'} or invoice is already paid.`);
+    }
     
     return {
         customer_id: customerId,
         invoice_id: invoice.invoice_id,
-        invoice_number: invoice.invoice_number
+        invoice_number: invoice.invoice_number,
+        status: finalStatus
     };
 }
 
 module.exports = {
-    processGHLWebhook
+    processGHLWebhook,
+    requestZoho
 };

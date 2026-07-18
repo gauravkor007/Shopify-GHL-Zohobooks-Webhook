@@ -10,11 +10,12 @@ app.get('/', (req, res) => {
     res.send('GHL to Zoho Books Webhook Service is running.');
 });
 
-// Webhook endpoint for GHL
-app.post('/webhook/ghl-order', async (req, res) => {
+// Webhook endpoint for Shopify
+app.post('/webhook/shopify-order', async (req, res) => {
     try {
         const payload = req.body;
-        console.log('Received webhook from GHL:', JSON.stringify(payload, null, 2));
+        console.log('Received webhook directly from Shopify');
+        console.log('Webhook Payload:', JSON.stringify(payload, null, 2));
 
         // Pass payload to our Zoho integration handler
         const result = await processGHLWebhook(payload);
