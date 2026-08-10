@@ -106,12 +106,16 @@ async function findOrCreateCustomer(contactInfo, billingAddress) {
     // Add billing address if available
     if (billingAddress) {
         let stateCode = (billingAddress.province_code || '').toUpperCase().trim();
-        // Zoho specific state codes
-        if (stateCode === 'AP') stateCode = 'AD';
-        if (stateCode === 'OR') stateCode = 'OD';
-        if (stateCode === 'UK') stateCode = 'UK';
-        if (stateCode === 'CG') stateCode = 'CG';
-        if (!stateCode) stateCode = 'MH';
+        if (billingAddress.country_code && billingAddress.country_code !== 'IN') {
+            stateCode = 'OT';
+        } else {
+            // Zoho specific state codes
+            if (stateCode === 'AP') stateCode = 'AD';
+            if (stateCode === 'OR') stateCode = 'OD';
+            if (stateCode === 'UK') stateCode = 'UK';
+            if (stateCode === 'CG') stateCode = 'CG';
+            if (!stateCode) stateCode = 'MH';
+        }
         
         newContact.billing_address = {
             attention: contactName,
@@ -215,7 +219,12 @@ async function processGHLWebhook(payload) {
     
     const billingAddress = payload.billing_address;
     let stateCode = 'MH';
-    if (billingAddress && billingAddress.province_code) {
+    
+    // Shopify test webhooks use a Canadian address (ON, Canada).
+    // Also handles real international orders for Zoho India edition.
+    if (billingAddress && billingAddress.country_code && billingAddress.country_code !== 'IN') {
+        stateCode = 'OT'; // "Other Territory" for export/international
+    } else if (billingAddress && billingAddress.province_code) {
         stateCode = billingAddress.province_code.toUpperCase().trim();
         if (stateCode === 'AP') stateCode = 'AD';
         if (stateCode === 'OR') stateCode = 'OD';
@@ -236,18 +245,42 @@ async function processGHLWebhook(payload) {
 
     const customerId = await findOrCreateCustomer(contactInfo, billingAddress);
     
-    // We unconditionally create the invoice since you mentioned new orders are prepaid 
-    // and we don't need the extra duplicate prevention logic.
-    const invoice = await createInvoice(customerId, orderData, stateCode);
+    // Use the exact reference number logic we use to create the invoice
+    const referenceNumber = orderData.order_name || orderData.name || orderData.id.toString();
     
-    // Mark the invoice as sent so we can record a payment against it
-    console.log(`Marking invoice ${invoice.invoice_id} as sent...`);
-    await requestZoho('POST', `/invoices/${invoice.invoice_id}/status/sent`);
+    let invoice = null;
+    if (referenceNumber) {
+        console.log(`Checking if invoice already exists for order ${referenceNumber}...`);
+        const encodedRef = encodeURIComponent(referenceNumber);
+        try {
+            const searchResponse = await requestZoho('GET', `/invoices?reference_number=${encodedRef}`);
+            if (searchResponse && searchResponse.invoices && searchResponse.invoices.length > 0) {
+                invoice = searchResponse.invoices[0];
+                console.log(`Found existing invoice: ${invoice.invoice_id} with status: ${invoice.status}`);
+            }
+        } catch (err) {
+            console.log(`Error searching for existing invoice, proceeding to create: ${err.message}`);
+        }
+    }
     
-    let finalStatus = 'Sent (Unpaid)';
+    let isNewInvoice = false;
+    if (!invoice) {
+        console.log(`Creating new invoice for customer: ${customerId}`);
+        invoice = await createInvoice(customerId, orderData, stateCode);
+        isNewInvoice = true;
+        
+        // Mark the invoice as sent so we can record a payment against it
+        console.log(`Marking invoice ${invoice.invoice_id} as sent...`);
+        await requestZoho('POST', `/invoices/${invoice.invoice_id}/status/sent`);
+        
+        // After sending, the status becomes 'sent'
+        invoice.status = 'sent';
+    }
     
-    // Only record a payment if the financial status is exactly 'paid'
-    if (orderData.financial_status === 'paid') {
+    let finalStatus = invoice.status || 'Sent (Unpaid)';
+    
+    // Only record a payment if the financial status is exactly 'paid' AND the invoice isn't already paid
+    if (orderData.financial_status === 'paid' && invoice.status !== 'paid') {
         console.log(`Recording payment for invoice ${invoice.invoice_id}...`);
         
         const invoiceTotal = invoice.total;
@@ -264,11 +297,16 @@ async function processGHLWebhook(payload) {
                 }
             ]
         };
-        await requestZoho('POST', '/customerpayments', paymentData);
-        console.log(`Payment recorded successfully for invoice ${invoice.invoice_id}`);
-        finalStatus = 'Paid';
+        
+        try {
+            await requestZoho('POST', '/customerpayments', paymentData);
+            console.log(`Payment recorded successfully for invoice ${invoice.invoice_id}`);
+            finalStatus = 'Paid';
+        } catch (e) {
+            console.log(`Failed to record payment: ${e.response ? JSON.stringify(e.response.data) : e.message}`);
+        }
     } else {
-        console.log(`Skipping payment record because financial status is: ${orderData.financial_status || 'unknown'} or invoice is already paid.`);
+        console.log(`Skipping payment record because financial status is: ${orderData.financial_status || 'unknown'} or invoice is already paid (${invoice.status}).`);
     }
     
     return {

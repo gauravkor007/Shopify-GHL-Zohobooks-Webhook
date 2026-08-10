@@ -14,8 +14,9 @@ app.get('/', (req, res) => {
 app.post('/webhook/shopify-order', async (req, res) => {
     try {
         const payload = req.body;
-        console.log('Received webhook directly from Shopify');
-        console.log('Webhook Payload:', JSON.stringify(payload, null, 2));
+        const topic = req.get('x-shopify-topic') || 'unknown';
+        console.log(`\n=== Received Shopify Webhook: ${topic} ===`);
+        console.log(`Order Name/ID: ${payload.name || payload.id}`);
 
         // Pass payload to our Zoho integration handler
         const result = await processGHLWebhook(payload);
